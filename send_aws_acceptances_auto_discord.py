@@ -3,13 +3,13 @@
 
 """
 Nom du script : send_aws_acceptances_auto_discord.py
-Description   : Automatisation de l'envoi d'emails d'acceptation AWS Cloud Club USTHB.
-                1. Génère un lien d'invitation Discord unique (max_uses=1) via l'API Discord.
-                2. Envoie l'e-mail avec le design officiel AWS Cloud Club USTHB.
-                3. Écrit le lien généré en colonne C et le statut "ENVOYÉ" en colonne D.
+Description   : Envoi des certificats AWS Cloud Club USTHB par e-mail.
+                Envoie les certificats locaux aux membres correspondants dans Google Sheets.
 """
+import mimetypes
 import os
 from pathlib import Path
+from email.message import EmailMessage
 from email.mime.image import MIMEImage
 import hashlib
 import html
@@ -52,6 +52,10 @@ DISCORD_CHANNEL_ID = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
 # ==============================================================================
 SPREADSHEET_ID = os.environ.get("SPREADSHEET_ID", "").strip()
 CREDENTIALS_FILE = os.environ.get("GOOGLE_CREDENTIALS_FILE", "credentials.json").strip()
+CERTIFICATES_DIR = os.environ.get(
+    "CERTIFICATES_DIR",
+    str(Path.home() / "Desktop" / "zertifikat club"),
+).strip()
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive"
@@ -476,89 +480,203 @@ def build_html_template(prenom: str, email: str, lien_discord: str) -> str:
 
 
 def main():
-  required = {
-    "DISCORD_BOT_TOKEN": DISCORD_BOT_TOKEN,
-    "DISCORD_CHANNEL_ID": DISCORD_CHANNEL_ID,
-    "SPREADSHEET_ID": SPREADSHEET_ID,
-    "SMTP_SENDER_EMAIL": SENDER_EMAIL,
-    "SMTP_APP_PASSWORD": APP_PASSWORD,
-  }
-  missing = [name for name, value in required.items() if not value]
-  if missing:
-    print("[ERREUR] Variables manquantes dans .env : " + ", ".join(missing))
-    return
+    print("=== AWS Cloud Club certificate sender ===")
+    required = {
+        "SPREADSHEET_ID": SPREADSHEET_ID,
+        "SMTP_SENDER_EMAIL": SENDER_EMAIL,
+        "SMTP_APP_PASSWORD": APP_PASSWORD,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        print("[ERREUR] Variables manquantes dans .env : " + ", ".join(missing))
+        return
 
-  # 1. Connexion Google Sheets
-  print("[1/3] Connexion à Google Sheets...")
-  try:
-    creds = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=SCOPES)
-    client = gspread.authorize(creds)
-    sheet = client.open_by_key(SPREADSHEET_ID).sheet1
-  except Exception as e:
-    print(f"[ERREUR] Connexion Google Sheets : {e}")
-    return
+    certificates_dir = Path(CERTIFICATES_DIR).expanduser()
+    if not certificates_dir.is_absolute():
+        certificates_dir = Path(__file__).resolve().parent / certificates_dir
+    if not certificates_dir.is_dir():
+        print(f"[ERREUR] Dossier de certificats introuvable : {certificates_dir}")
+        return
 
-  rows = sheet.get_all_values()
-  if len(rows) <= 1:
-    print("Aucun candidat à traiter.")
-    return
-
-  print(f"[2/3] Données chargées : {len(rows) - 1} ligne(s).")
-
-  # 2. Connexion SMTP Gmail (STARTTLS port 587)
-  print("[3/3] Connexion au serveur SMTP Gmail...")
-  try:
-    server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30)
-    server.ehlo()
-    server.starttls()
-    server.ehlo()
-    server.login(SENDER_EMAIL, APP_PASSWORD)
-    print("Connexion SMTP réussie. Début des envois...\n")
-  except Exception as e:
-    print(f"[ERREUR] Connexion SMTP : {e}")
-    return
-
-  sent_count = 0
-
-  for row_idx, row in enumerate(rows[1:], start=2):
-    prenom = row[0].strip() if len(row) > 0 else ""
-    email = row[1].strip() if len(row) > 1 else ""
-    existing_link = row[2].strip() if len(row) > 2 else ""
-    statut = row[3].strip() if len(row) > 3 else ""
-
-    if not email or statut.upper() == "ENVOYÉ":
-      continue
-
-    # Récupération ou création du lien Discord unique
-    if existing_link and existing_link.startswith("https://discord.gg/"):
-      lien_discord = existing_link
-    else:
-      try:
-        lien_discord = create_discord_invite()
-        sheet.update_cell(row_idx, 3, lien_discord)
-      except Exception as err:
-        print(f"✖ Échec création lien Discord pour {prenom} ({email}) : {err}")
-        continue
-
-    # Assemblage de l'email
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = SUBJECT
-    msg["From"] = f"AWS Cloud Club USTHB <{SENDER_EMAIL}>"
-    msg["To"] = email
-    msg.attach(MIMEText(build_html_template(prenom, email, lien_discord), "html", "utf-8"))
-
-    # Envoi
+    print(f"[INFO] Dossier des certificats : {certificates_dir}")
+    print("[1/3] Connexion à Google Sheets et lecture de la première feuille...")
     try:
-      server.sendmail(SENDER_EMAIL, email, msg.as_string())
-      print(f"✔ Envoyé à : {prenom} ({email}) | Discord : {lien_discord}")
-      sheet.update_cell(row_idx, 4, "ENVOYÉ")
-      sent_count += 1
-      time.sleep(1)
-    except Exception as e:
-      print(f"✖ Échec d'envoi pour {email} : {e}")
+        creds = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=SCOPES)
+        client = gspread.authorize(creds)
+        sheet = client.open_by_key(SPREADSHEET_ID).sheet1
+        rows = sheet.get_all_values()
+    except Exception as error:
+        print(f"[ERREUR] Connexion ou lecture Google Sheets : {error}")
+        return
 
-  server.quit()
-  print(f"\nTraitement terminé : {sent_count} email(s) envoyé(s) avec succès.")
+    if not rows:
+        print("[ERREUR] La feuille Google Sheets est vide.")
+        return
+
+    print(f"[INFO] Feuille lue : {sheet.title} ({len(rows) - 1} ligne(s) de données).")
+    headers = [header.strip() for header in rows[0]]
+    normalized_headers = [normalize_key(header) for header in headers]
+    name_col = find_header_column(
+        normalized_headers,
+        {"name", "fullname", "membername", "nom", "nomcomplet", "nometprenom", "prenomnom"},
+    )
+    email_col = find_header_column(normalized_headers, {"email", "emailaddress", "mail", "courriel"})
+    if name_col is None or email_col is None:
+        print("[ERREUR] La première ligne doit contenir une colonne Name et une colonne Email.")
+        return
+
+    status_col = find_header_column(normalized_headers, {"certificatestatus"})
+    if status_col is None:
+        status_col = len(headers)
+        try:
+            if status_col >= sheet.col_count:
+                sheet.add_cols(status_col - sheet.col_count + 1)
+            sheet.update_cell(1, status_col + 1, "Certificate Status")
+            print("[INFO] Colonne 'Certificate Status' ajoutée à la feuille.")
+        except Exception as error:
+            print(f"[ERREUR] Impossible d'ajouter la colonne Certificate Status : {error}")
+            return
+    else:
+        print(f"[INFO] Colonne de statut trouvée : {headers[status_col]}.")
+
+    members_by_name = {}
+    for row_idx, row in enumerate(rows[1:], start=2):
+        name = row[name_col].strip() if name_col < len(row) else ""
+        email = row[email_col].strip() if email_col < len(row) else ""
+        status = row[status_col].strip() if status_col < len(row) else ""
+        if name:
+            members_by_name.setdefault(normalize_key(name), []).append(
+                {"name": name, "email": email, "row": row_idx, "status": status}
+            )
+    print(f"[INFO] {sum(map(len, members_by_name.values()))} membre(s) avec un nom chargé.")
+
+    print("[2/3] Recherche des certificats dans les dossiers d'équipe...")
+    certificates = sorted(
+        (
+            certificate
+            for certificate in certificates_dir.rglob("*")
+            if certificate.is_file()
+            and certificate.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg"}
+        ),
+        key=lambda certificate: certificate.relative_to(certificates_dir).as_posix().casefold(),
+    )
+    if not certificates:
+        print("Aucun certificat PDF, PNG ou JPG trouvé dans le dossier.")
+        return
+
+    sent_count = 0
+    skipped_count = 0
+    failed_count = 0
+    status_update_errors = 0
+    print(f"[INFO] {len(certificates)} certificat(s) trouvé(s).")
+    print("[3/3] Connexion SMTP et traitement séquentiel des certificats...")
+    try:
+        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(SENDER_EMAIL, APP_PASSWORD)
+            print(f"[INFO] Authentifié auprès de {SMTP_SERVER} en tant que {SENDER_EMAIL}.")
+
+            for certificate_index, certificate in enumerate(certificates, start=1):
+                relative_path = certificate.relative_to(certificates_dir)
+                print(
+                    f"\n[{certificate_index}/{len(certificates)}] "
+                    f"Certificat : {relative_path}"
+                )
+                print(f"[INFO] Nom recherché dans la feuille : {certificate.stem}")
+                members = members_by_name.get(normalize_key(certificate.stem), [])
+                if len(members) != 1:
+                    reason = "aucun membre correspondant" if not members else "nom ambigu dans la feuille"
+                    print(f"[IGNORÉ] {reason.capitalize()} pour {certificate.name}.")
+                    skipped_count += 1
+                    continue
+
+                member = members[0]
+                print(
+                    f"[TROUVÉ] {member['name']} — {member['email'] or 'e-mail manquant'} "
+                    f"(ligne {member['row']})."
+                )
+                if not member["email"]:
+                    print(f"[IGNORÉ] Adresse e-mail manquante pour {member['name']}.")
+                    skipped_count += 1
+                    continue
+                if member["status"].strip().casefold() in {"sent", "envoyé", "envoye"}:
+                    print(f"[IGNORÉ] Certificat déjà envoyé à {member['name']}.")
+                    skipped_count += 1
+                    continue
+
+                try:
+                    message = EmailMessage()
+                    message["Subject"] = "Votre certificat AWS Cloud Club USTHB"
+                    message["From"] = f"AWS Cloud Club USTHB <{SENDER_EMAIL}>"
+                    message["To"] = member["email"]
+                    message.set_content(
+                        f"Bonjour {member['name']},\n\n"
+                        "Veuillez trouver votre certificat en pièce jointe.\n\n"
+                        "AWS Cloud Club USTHB"
+                    )
+                    content_type, _ = mimetypes.guess_type(certificate.name)
+                    maintype, subtype = (
+                        content_type.split("/", 1)
+                        if content_type
+                        else ("application", "octet-stream")
+                    )
+                    attachment = certificate.read_bytes()
+                    message.add_attachment(
+                        attachment,
+                        maintype=maintype,
+                        subtype=subtype,
+                        filename=certificate.name,
+                    )
+                    print(
+                        f"[INFO] Pièce jointe prête : {certificate.name} "
+                        f"({content_type or 'application/octet-stream'}, {len(attachment)} octet(s))."
+                    )
+                    refused_recipients = server.send_message(message)
+                    if refused_recipients:
+                        raise RuntimeError(
+                            "SMTP a refusé le destinataire : "
+                            + ", ".join(refused_recipients)
+                        )
+                    sent_count += 1
+                    print(f"[ENVOYÉ] E-mail accepté par SMTP pour {member['email']}.")
+                except Exception as error:
+                    failed_count += 1
+                    print(f"[ERREUR] Échec pour {member['name']} <{member['email']}> : {error}")
+                    continue
+
+                try:
+                    sheet.update_cell(member["row"], status_col + 1, "SENT")
+                    print(f"[INFO] Statut mis à jour sur la ligne {member['row']} : SENT.")
+                    time.sleep(1)
+                except Exception as error:
+                    status_update_errors += 1
+                    print(
+                        f"[ERREUR] L'e-mail a été envoyé, mais le statut n'a pas pu "
+                        f"être enregistré pour {member['name']} : {error}"
+                    )
+    except Exception as error:
+        print(f"[ERREUR] Connexion SMTP ou authentification : {error}")
+        return
+
+    print("\n=== Résumé ===")
+    print(f"E-mails acceptés par SMTP : {sent_count}")
+    print(f"Certificats ignorés : {skipped_count}")
+    print(f"Échecs d'envoi : {failed_count}")
+    print(f"Échecs de mise à jour du statut : {status_update_errors}")
+
+
+def normalize_key(value):
+    ascii_value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", ascii_value.casefold())
+
+
+def find_header_column(headers, accepted_names):
+    return next(
+        (index for index, header in enumerate(headers) if header in accepted_names),
+        None,
+    )
 
 if __name__ == "__main__":
   main()
