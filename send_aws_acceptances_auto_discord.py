@@ -3,23 +3,20 @@
 
 """
 Nom du script : send_aws_acceptances_auto_discord.py
-Description   : Envoi des certificats AWS Cloud Club USTHB par e-mail.
-                Envoie les certificats locaux aux membres correspondants dans Google Sheets.
+Description   : Envoi d'invitations au serveur Discord AWS Cloud Club USTHB par e-mail.
 """
-import mimetypes
 import os
 from pathlib import Path
-from email.message import EmailMessage
-from email.mime.image import MIMEImage
 import hashlib
 import html
 import re
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import smtplib
 import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from urllib.parse import urlparse
 import gspread
 from google.oauth2.service_account import Credentials
 import requests
@@ -50,12 +47,11 @@ DISCORD_CHANNEL_ID = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
 # ==============================================================================
 # 2. PARAMÈTRES GOOGLE SHEETS
 # ==============================================================================
-SPREADSHEET_ID = os.environ.get("SPREADSHEET_ID", "").strip()
-CREDENTIALS_FILE = os.environ.get("GOOGLE_CREDENTIALS_FILE", "credentials.json").strip()
-CERTIFICATES_DIR = os.environ.get(
-    "CERTIFICATES_DIR",
-    str(Path.home() / "Desktop" / "zertifikat club"),
+SPREADSHEET_ID = os.environ.get(
+    "SPREADSHEET_ID",
+    "1-mgVCZyiPyQPoinX-F_2u-AS8Wew87cTcM3PvlXhD6U",
 ).strip()
+CREDENTIALS_FILE = os.environ.get("GOOGLE_CREDENTIALS_FILE", "credentials.json").strip()
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive"
@@ -75,8 +71,10 @@ APP_PASSWORD = os.environ.get("SMTP_APP_PASSWORD", "").strip()
 SUBJECT = "Bienvenue dans l'aventure — AWS Cloud Club USTHB ☁️🚀"
 
 
-def create_discord_invite() -> str:
+def create_discord_invite() -> tuple[str, datetime]:
     """Génère une invitation unique (1 utilisation max, expire après 7 jours) via l'API Discord."""
+    if not DISCORD_CHANNEL_ID:
+        raise RuntimeError("DISCORD_CHANNEL_ID is missing from .env")
     url = f"https://discord.com/api/v10/channels/{DISCORD_CHANNEL_ID}/invites"
     token = DISCORD_BOT_TOKEN.removeprefix("Bot ").strip()
     if not token:
@@ -92,16 +90,25 @@ def create_discord_invite() -> str:
     }
 
     response = requests.post(url, headers=headers, json=payload, timeout=10)
-    if response.status_code in (200, 201):
-        invite_code = response.json().get("code")
-        return f"https://discord.gg/{invite_code}"
-    elif response.status_code == 401:
-        raise RuntimeError("Discord rejected DISCORD_BOT_TOKEN (401). Use the current bot token from Discord Developer Portal.")
-    else:
-        raise RuntimeError(f"Erreur API Discord ({response.status_code}) : {response.text}")
+    response.raise_for_status()
+    invite = response.json()
+    invite_code = invite.get("code")
+    expires_at = invite.get("expires_at")
+    if not invite_code or not expires_at:
+        raise RuntimeError("Discord response did not include an invite code and expiration.")
+    try:
+        expiration = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise RuntimeError("Discord returned an invalid invite expiration.") from error
+    return f"https://discord.gg/{invite_code}", expiration
 
 
-def build_html_template(prenom: str, email: str, lien_discord: str) -> str:
+def build_html_template(
+    prenom: str,
+    email: str,
+    lien_discord: str,
+    expiration: datetime,
+) -> str:
     """Intègre le design AWS Cloud Club USTHB (thème sombre) au format compatible e-mail."""
 
     # ---- Réglages à adapter ----
@@ -121,19 +128,7 @@ def build_html_template(prenom: str, email: str, lien_discord: str) -> str:
     # Pass ID stable dérivé de l'e-mail : CC-3F9A1B
     pass_id = "CC-" + hashlib.sha1(email.lower().encode("utf-8")).hexdigest()[:6].upper()
 
-    # Date d'expiration réelle de l'invitation Discord (repli : aujourd'hui + 7 jours)
-    expiry = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%d/%m/%Y")
-    try:
-        code = lien_discord.rstrip("/").rsplit("/", 1)[-1]
-        r = requests.get(
-            f"https://discord.com/api/v10/invites/{code}",
-            params={"with_expiration": "true"},
-            timeout=10,
-        )
-        if r.status_code == 200 and r.json().get("expires_at"):
-            expiry = datetime.fromisoformat(r.json()["expires_at"]).strftime("%d/%m/%Y")
-    except Exception:
-        pass
+    expiry = expiration.astimezone(timezone.utc).strftime("%d/%m/%Y")
 
     template = r"""<!DOCTYPE html>
 <html lang="fr" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
@@ -480,8 +475,10 @@ def build_html_template(prenom: str, email: str, lien_discord: str) -> str:
 
 
 def main():
-    print("=== AWS Cloud Club certificate sender ===")
+    print("=== AWS Cloud Club Discord invite sender ===")
     required = {
+        "DISCORD_BOT_TOKEN": DISCORD_BOT_TOKEN,
+        "DISCORD_CHANNEL_ID": DISCORD_CHANNEL_ID,
         "SPREADSHEET_ID": SPREADSHEET_ID,
         "SMTP_SENDER_EMAIL": SENDER_EMAIL,
         "SMTP_APP_PASSWORD": APP_PASSWORD,
@@ -491,26 +488,18 @@ def main():
         print("[ERREUR] Variables manquantes dans .env : " + ", ".join(missing))
         return
 
-    certificates_dir = Path(CERTIFICATES_DIR).expanduser()
-    if not certificates_dir.is_absolute():
-        certificates_dir = Path(__file__).resolve().parent / certificates_dir
-    if not certificates_dir.is_dir():
-        print(f"[ERREUR] Dossier de certificats introuvable : {certificates_dir}")
-        return
-
-    print(f"[INFO] Dossier des certificats : {certificates_dir}")
     print("[1/3] Connexion à Google Sheets et lecture de la première feuille...")
     try:
         creds = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=SCOPES)
         client = gspread.authorize(creds)
-        sheet = client.open_by_key(SPREADSHEET_ID).sheet1
+        sheet = client.open_by_key(SPREADSHEET_ID).get_worksheet(0)
         rows = sheet.get_all_values()
     except Exception as error:
         print(f"[ERREUR] Connexion ou lecture Google Sheets : {error}")
         return
 
-    if not rows:
-        print("[ERREUR] La feuille Google Sheets est vide.")
+    if len(rows) <= 1:
+        print("Aucun membre à traiter dans la première feuille.")
         return
 
     print(f"[INFO] Feuille lue : {sheet.title} ({len(rows) - 1} ligne(s) de données).")
@@ -525,51 +514,37 @@ def main():
         print("[ERREUR] La première ligne doit contenir une colonne Name et une colonne Email.")
         return
 
-    status_col = find_header_column(normalized_headers, {"certificatestatus"})
-    if status_col is None:
-        status_col = len(headers)
-        try:
-            if status_col >= sheet.col_count:
-                sheet.add_cols(status_col - sheet.col_count + 1)
-            sheet.update_cell(1, status_col + 1, "Certificate Status")
-            print("[INFO] Colonne 'Certificate Status' ajoutée à la feuille.")
-        except Exception as error:
-            print(f"[ERREUR] Impossible d'ajouter la colonne Certificate Status : {error}")
-            return
-    else:
-        print(f"[INFO] Colonne de statut trouvée : {headers[status_col]}.")
-
-    members_by_name = {}
-    for row_idx, row in enumerate(rows[1:], start=2):
-        name = row[name_col].strip() if name_col < len(row) else ""
-        email = row[email_col].strip() if email_col < len(row) else ""
-        status = row[status_col].strip() if status_col < len(row) else ""
-        if name:
-            members_by_name.setdefault(normalize_key(name), []).append(
-                {"name": name, "email": email, "row": row_idx, "status": status}
-            )
-    print(f"[INFO] {sum(map(len, members_by_name.values()))} membre(s) avec un nom chargé.")
-
-    print("[2/3] Recherche des certificats dans les dossiers d'équipe...")
-    certificates = sorted(
-        (
-            certificate
-            for certificate in certificates_dir.rglob("*")
-            if certificate.is_file()
-            and certificate.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg"}
-        ),
-        key=lambda certificate: certificate.relative_to(certificates_dir).as_posix().casefold(),
-    )
-    if not certificates:
-        print("Aucun certificat PDF, PNG ou JPG trouvé dans le dossier.")
+    try:
+        invite_col = ensure_sheet_column(
+            sheet,
+            headers,
+            normalized_headers,
+            {"discordinvite", "discordinvitelink", "discordcode", "invitelink"},
+            "Discord Invite",
+        )
+        expiry_col = ensure_sheet_column(
+            sheet,
+            headers,
+            normalized_headers,
+            {"discordinviteexpires", "discordinviteexpiry", "inviteexpires", "inviteexpiry"},
+            "Discord Invite Expires",
+        )
+        status_col = ensure_sheet_column(
+            sheet,
+            headers,
+            normalized_headers,
+            {"discordstatus", "discordinvitestatus", "invitestatus"},
+            "Discord Status",
+        )
+    except Exception as error:
+        print(f"[ERREUR] Impossible de préparer les colonnes d'invitation : {error}")
         return
 
     sent_count = 0
     skipped_count = 0
     failed_count = 0
     status_update_errors = 0
-    print(f"[INFO] {len(certificates)} certificat(s) trouvé(s).")
-    print("[3/3] Connexion SMTP et traitement séquentiel des certificats...")
+    print("[2/3] Connexion au serveur SMTP Gmail...")
     try:
         with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30) as server:
             server.ehlo()
@@ -578,83 +553,75 @@ def main():
             server.login(SENDER_EMAIL, APP_PASSWORD)
             print(f"[INFO] Authentifié auprès de {SMTP_SERVER} en tant que {SENDER_EMAIL}.")
 
-            for certificate_index, certificate in enumerate(certificates, start=1):
-                relative_path = certificate.relative_to(certificates_dir)
-                print(
-                    f"\n[{certificate_index}/{len(certificates)}] "
-                    f"Certificat : {relative_path}"
-                )
-                print(f"[INFO] Nom recherché dans la feuille : {certificate.stem}")
-                members = members_by_name.get(normalize_key(certificate.stem), [])
-                if len(members) != 1:
-                    reason = "aucun membre correspondant" if not members else "nom ambigu dans la feuille"
-                    print(f"[IGNORÉ] {reason.capitalize()} pour {certificate.name}.")
-                    skipped_count += 1
-                    continue
+            print("[3/3] Création et envoi des invitations Discord...")
+            for row_idx, row in enumerate(rows[1:], start=2):
+                name = row[name_col].strip() if name_col < len(row) else ""
+                email = row[email_col].strip() if email_col < len(row) else ""
+                invite_link = row[invite_col].strip() if invite_col < len(row) else ""
+                invite_expiry_text = row[expiry_col].strip() if expiry_col < len(row) else ""
+                status = row[status_col].strip() if status_col < len(row) else ""
 
-                member = members[0]
-                print(
-                    f"[TROUVÉ] {member['name']} — {member['email'] or 'e-mail manquant'} "
-                    f"(ligne {member['row']})."
-                )
-                if not member["email"]:
-                    print(f"[IGNORÉ] Adresse e-mail manquante pour {member['name']}.")
+                if not name or not email:
+                    print(f"[IGNORÉ] Nom ou e-mail manquant à la ligne {row_idx}.")
                     skipped_count += 1
                     continue
-                if member["status"].strip().casefold() in {"sent", "envoyé", "envoye"}:
-                    print(f"[IGNORÉ] Certificat déjà envoyé à {member['name']}.")
+                if normalize_key(status) in {"sent", "envoye"}:
+                    print(f"[IGNORÉ] Invitation déjà envoyée à {name}.")
                     skipped_count += 1
                     continue
 
                 try:
-                    message = EmailMessage()
-                    message["Subject"] = "Votre certificat AWS Cloud Club USTHB"
+                    expiration = parse_invite_expiration(invite_expiry_text)
+                    invite_is_valid = (
+                        is_discord_invite_url(invite_link)
+                        and expiration is not None
+                        and expiration > datetime.now(timezone.utc)
+                    )
+                    if not invite_is_valid:
+                        invite_link, expiration = create_discord_invite()
+                        sheet.update_cell(row_idx, invite_col + 1, invite_link)
+                        sheet.update_cell(row_idx, expiry_col + 1, expiration.isoformat())
+                        print(f"[INFO] Invitation créée et enregistrée pour {name}.")
+                    if expiration is None:
+                        raise RuntimeError("The Discord invite expiration is unavailable.")
+
+                    message = MIMEMultipart("alternative")
+                    message["Subject"] = SUBJECT
                     message["From"] = f"AWS Cloud Club USTHB <{SENDER_EMAIL}>"
-                    message["To"] = member["email"]
-                    message.set_content(
-                        f"Bonjour {member['name']},\n\n"
-                        "Veuillez trouver votre certificat en pièce jointe.\n\n"
-                        "AWS Cloud Club USTHB"
+                    message["To"] = email
+                    message.attach(
+                        MIMEText(
+                            build_html_template(name, email, invite_link, expiration),
+                            "html",
+                            "utf-8",
+                        )
                     )
-                    content_type, _ = mimetypes.guess_type(certificate.name)
-                    maintype, subtype = (
-                        content_type.split("/", 1)
-                        if content_type
-                        else ("application", "octet-stream")
+                    refused_recipients = server.sendmail(
+                        SENDER_EMAIL,
+                        email,
+                        message.as_string(),
                     )
-                    attachment = certificate.read_bytes()
-                    message.add_attachment(
-                        attachment,
-                        maintype=maintype,
-                        subtype=subtype,
-                        filename=certificate.name,
-                    )
-                    print(
-                        f"[INFO] Pièce jointe prête : {certificate.name} "
-                        f"({content_type or 'application/octet-stream'}, {len(attachment)} octet(s))."
-                    )
-                    refused_recipients = server.send_message(message)
                     if refused_recipients:
                         raise RuntimeError(
                             "SMTP a refusé le destinataire : "
                             + ", ".join(refused_recipients)
                         )
                     sent_count += 1
-                    print(f"[ENVOYÉ] E-mail accepté par SMTP pour {member['email']}.")
+                    print(f"[ENVOYÉ] Invitation Discord envoyée à {name} <{email}>.")
                 except Exception as error:
                     failed_count += 1
-                    print(f"[ERREUR] Échec pour {member['name']} <{member['email']}> : {error}")
+                    print(f"[ERREUR] Échec pour {name} <{email}> : {error}")
                     continue
 
                 try:
-                    sheet.update_cell(member["row"], status_col + 1, "SENT")
-                    print(f"[INFO] Statut mis à jour sur la ligne {member['row']} : SENT.")
+                    sheet.update_cell(row_idx, status_col + 1, "SENT")
+                    print(f"[INFO] Statut mis à jour sur la ligne {row_idx} : SENT.")
                     time.sleep(1)
                 except Exception as error:
                     status_update_errors += 1
                     print(
                         f"[ERREUR] L'e-mail a été envoyé, mais le statut n'a pas pu "
-                        f"être enregistré pour {member['name']} : {error}"
+                        f"être enregistré pour {name} : {error}"
                     )
     except Exception as error:
         print(f"[ERREUR] Connexion SMTP ou authentification : {error}")
@@ -662,7 +629,7 @@ def main():
 
     print("\n=== Résumé ===")
     print(f"E-mails acceptés par SMTP : {sent_count}")
-    print(f"Certificats ignorés : {skipped_count}")
+    print(f"Invitations ignorées : {skipped_count}")
     print(f"Échecs d'envoi : {failed_count}")
     print(f"Échecs de mise à jour du statut : {status_update_errors}")
 
@@ -678,5 +645,43 @@ def find_header_column(headers, accepted_names):
         None,
     )
 
+
+def ensure_sheet_column(sheet, headers, normalized_headers, accepted_names, new_header):
+    column = find_header_column(normalized_headers, accepted_names)
+    if column is not None:
+        return column
+
+    column = len(headers)
+    if column >= sheet.col_count:
+        sheet.add_cols(column - sheet.col_count + 1)
+    sheet.update_cell(1, column + 1, new_header)
+    headers.append(new_header)
+    normalized_headers.append(normalize_key(new_header))
+    print(f"[INFO] Colonne '{new_header}' ajoutée à la feuille.")
+    return column
+
+
+def parse_invite_expiration(value):
+    if not value:
+        return None
+    try:
+        expiration = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if expiration.tzinfo is None:
+        return None
+    return expiration.astimezone(timezone.utc)
+
+
+def is_discord_invite_url(value):
+    parsed = urlparse(value)
+    allowed_hosts = {"discord.gg", "www.discord.gg", "discord.com", "www.discord.com"}
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc.casefold() in allowed_hosts
+        and bool(parsed.path.strip("/"))
+    )
+
+
 if __name__ == "__main__":
-  main()
+    main()

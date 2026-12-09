@@ -1,21 +1,21 @@
-# AWS Cloud Club certificate sender
+# AWS Cloud Club Discord invite sender
 
-This script walks through the certificate folder's team subfolders in order. For each certificate file, it matches the filename to a member in the first tab of a Google Sheet, gets that member's email, sends the certificate as an attachment, and then moves on to the next file.
+This script reads member names and email addresses from the first worksheet, creates a personal Discord invite, and emails it to each member. By default it uses the Google Sheet specified for this sender in `.env.example`; set `SPREADSHEET_ID` in `.env` to override it.
 
-## Sheet and certificate format
+## Sheet format
 
-- The first row must contain a `Name` (or `Full Name`) column and an `Email` column.
-- Save each certificate as a PDF, PNG, JPG, or JPEG whose filename (without its extension) matches the member's name. For example, `BEDDIAF_yakoub_moussa.png` matches `Beddiaf Yakoub Moussa` in the sheet. Matching ignores capitalization, spaces, underscores, other punctuation, and accents.
-- You can put certificates in team subfolders under `certificates/`; the folder names do not need to match anything in the sheet.
-- The script creates a `Certificate Status` column if needed and marks successful sends as `SENT`, so rerunning it skips those members.
-- The console reports the folder/file being processed, the matched member and email, attachment details, skips/errors, and a final summary.
+- The first row must have a `Name` (or `Full Name`) column and an `Email` column.
+- The script adds `Discord Invite`, `Discord Invite Expires`, and `Discord Status` columns if they are missing.
+- Each invite is limited to one use and expires after seven days. The invite URL and expiration are saved before the email is sent so an unsent invitation can be retried.
+- Successful sends are marked `SENT`; rows already marked `SENT` or `ENVOYÉ` are skipped.
 
 ## Setup
 
 1. Install Python 3.10 or newer.
 2. Install dependencies: `python -m pip install -r requirements.txt`.
-3. Copy `.env.example` to `.env` and fill in the Google Sheets and SMTP settings. `CERTIFICATES_DIR` defaults to `~/Desktop/zertifikat club`; change it if your folder is elsewhere.
-4. Place the Google service account JSON at the path in `GOOGLE_CREDENTIALS_FILE` (default: `credentials.json`). Share the spreadsheet with the service account email from that JSON file.
-5. Run `python send_aws_acceptances_auto_discord.py`.
+3. Copy `.env.example` to `.env` (or update your existing `.env`) and set your Discord bot token, SMTP sender email, and Gmail app password.
+4. Create your Discord server and invite the bot. Set `DISCORD_CHANNEL_ID` to a channel in that server where the bot can create invites. The bot needs permission to create instant invites.
+5. Place the Google service-account JSON at the path in `GOOGLE_CREDENTIALS_FILE` (default: `credentials.json`) and share the spreadsheet with the service-account email from that JSON file.
+6. Run `python send_aws_acceptances_auto_discord.py`.
 
 `.env` and `credentials.json` are excluded by `.gitignore`; never commit them. Do not put secrets in source code or issue comments.
